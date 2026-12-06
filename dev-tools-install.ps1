@@ -73,9 +73,226 @@ function Test-PackageInstalled {
     $output = & winget list --id $PackageId --exact --accept-source-agreements 2>&1
 
     # winget often returns exit code 0 even when no package is found; parse the output instead
-    $match = ($output | Out-String) -match "(?im)^\s*$([regex]::Escape($PackageId))\s+"
+    $match = ($output | Out-String) -match "(?im)^\s*.*?\b$([regex]::Escape($PackageId))\s+"
 
     return $match
+}
+
+function Get-LatestPythonPackageId {
+    $searchOutput = & winget search --id Python.Python.3 --source winget --accept-source-agreements --disable-interactivity 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to search the Winget source for Python 3 packages: $($searchOutput | Out-String)"
+    }
+
+    $pythonMinorVersions = [regex]::Matches(
+        ($searchOutput | Out-String),
+        '(?m)\bPython\.Python\.3\.(\d+)\s+'
+    ) | ForEach-Object { [int]$_.Groups[1].Value }
+
+    if (-not $pythonMinorVersions) {
+        throw "No Python 3 versioned packages were found in the Winget source."
+    }
+
+    $latestMinorVersion = ($pythonMinorVersions | Measure-Object -Maximum).Maximum
+    $packageId = "Python.Python.3.$latestMinorVersion"
+    Write-Log "Latest Python package found: $packageId" -Level "INFO"
+    return $packageId
+}
+
+function Get-FnmExecutablePath {
+    $currentPathEntries = @($env:Path -split ';')
+    $persistedPathEntries = @(
+        [Environment]::GetEnvironmentVariable("Path", "User") -split ';'
+        [Environment]::GetEnvironmentVariable("Path", "Machine") -split ';'
+    )
+
+    foreach ($pathEntry in $persistedPathEntries) {
+        if ($pathEntry -and $currentPathEntries -notcontains $pathEntry) {
+            $env:Path = "$env:Path;$pathEntry"
+            $currentPathEntries += $pathEntry
+        }
+    }
+
+    $fnmCommand = Get-Command fnm -CommandType Application -ErrorAction SilentlyContinue
+    if ($fnmCommand) {
+        return $fnmCommand.Source
+    }
+
+    if ($env:LOCALAPPDATA) {
+        $wingetLinkPath = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\fnm.exe"
+        if (Test-Path $wingetLinkPath) {
+            return $wingetLinkPath
+        }
+    }
+
+    return $null
+}
+
+function Invoke-FnmCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = & $ExecutablePath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            Output   = @($output)
+        }
+    } catch {
+        return [pscustomobject]@{
+            ExitCode = 1
+            Output   = @($PSItem.Exception.Message)
+        }
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+}
+
+function Get-FnmLatestLtsStatus {
+    param(
+        [Parameter(Mandatory = $true)][string]$FnmExecutable
+    )
+
+    $latestLtsResult = Invoke-FnmCommand -ExecutablePath $FnmExecutable -Arguments @("list-remote", "--lts", "--latest")
+    if ($latestLtsResult.ExitCode -ne 0) {
+        return [pscustomobject]@{
+            CanCheck       = $false
+            LatestVersion  = $null
+            IsInstalled    = $false
+            IsDefault      = $false
+            ErrorMessage   = $latestLtsResult.Output | Out-String
+        }
+    }
+
+    $latestMatch = [regex]::Match(($latestLtsResult.Output | Out-String), '(?i)\bv?(\d+\.\d+\.\d+)\b')
+    if (-not $latestMatch.Success) {
+        return [pscustomobject]@{
+            CanCheck       = $false
+            LatestVersion  = $null
+            IsInstalled    = $false
+            IsDefault      = $false
+            ErrorMessage   = "fnm did not return a valid latest LTS version: $($latestLtsResult.Output | Out-String)"
+        }
+    }
+    $latestVersion = $latestMatch.Groups[1].Value
+
+    $installedVersionsResult = Invoke-FnmCommand -ExecutablePath $FnmExecutable -Arguments @("list")
+    if ($installedVersionsResult.ExitCode -ne 0) {
+        return [pscustomobject]@{
+            CanCheck       = $false
+            LatestVersion  = $latestVersion
+            IsInstalled    = $false
+            IsDefault      = $false
+            ErrorMessage   = $installedVersionsResult.Output | Out-String
+        }
+    }
+
+    $installedVersions = [regex]::Matches(
+        ($installedVersionsResult.Output | Out-String),
+        '(?i)\bv?(\d+\.\d+\.\d+)\b'
+    ) | ForEach-Object { $_.Groups[1].Value }
+
+    $defaultVersionResult = Invoke-FnmCommand -ExecutablePath $FnmExecutable -Arguments @("default")
+    if ($defaultVersionResult.ExitCode -ne 0) {
+        return [pscustomobject]@{
+            CanCheck       = $false
+            LatestVersion  = $latestVersion
+            IsInstalled    = $installedVersions -contains $latestVersion
+            IsDefault      = $false
+            ErrorMessage   = $defaultVersionResult.Output | Out-String
+        }
+    }
+
+    $defaultMatch = [regex]::Match(($defaultVersionResult.Output | Out-String), '(?i)\bv?(\d+\.\d+\.\d+)\b')
+    $defaultVersion = if ($defaultMatch.Success) { $defaultMatch.Groups[1].Value } else { $null }
+
+    return [pscustomobject]@{
+        CanCheck       = $true
+        LatestVersion  = $latestVersion
+        IsInstalled    = $installedVersions -contains $latestVersion
+        IsDefault      = $defaultVersion -eq $latestVersion
+        ErrorMessage   = $null
+    }
+}
+
+function Install-LatestNodeLts {
+    $fnmExecutable = Get-FnmExecutablePath
+    if (-not $fnmExecutable) {
+        Write-Log "fnm was not found after its installation; cannot install Node.js LTS." -Level "ERROR"
+        return $false
+    }
+
+    $profilePath = $PROFILE.CurrentUserCurrentHost
+    $profileDirectory = Split-Path -Parent $profilePath
+    $profileLine = "fnm env --use-on-cd --shell powershell | Out-String | Invoke-Expression"
+
+    try {
+        if (-not (Test-Path $profileDirectory)) {
+            New-Item -ItemType Directory -Path $profileDirectory -Force | Out-Null
+        }
+        if (-not (Test-Path $profilePath)) {
+            New-Item -ItemType File -Path $profilePath -Force | Out-Null
+        }
+
+        $profileContent = Get-Content -Path $profilePath -Raw
+        if ([string]::IsNullOrEmpty($profileContent) -or $profileContent.IndexOf($profileLine, [StringComparison]::Ordinal) -lt 0) {
+            Add-Content -Path $profilePath -Value "`r`n$profileLine"
+            Write-Log "Added fnm initialization to the PowerShell profile: $profilePath" -Level "INFO"
+        } else {
+            Write-Log "fnm initialization is already present in the PowerShell profile." -Level "INFO"
+        }
+    } catch {
+        Write-Log "Unable to configure fnm in the PowerShell profile: $($PSItem.Exception.Message)" -Level "ERROR"
+        return $false
+    }
+
+    $fnmEnvironment = Invoke-FnmCommand -ExecutablePath $fnmExecutable -Arguments @("env", "--use-on-cd", "--shell", "powershell")
+    if ($fnmEnvironment.ExitCode -ne 0) {
+        Write-Log "Unable to initialize fnm for this PowerShell session: $($fnmEnvironment.Output | Out-String)" -Level "ERROR"
+        return $false
+    }
+
+    try {
+        Invoke-Expression ($fnmEnvironment.Output | Out-String)
+    } catch {
+        Write-Log "Unable to apply fnm's PowerShell environment: $($PSItem.Exception.Message)" -Level "ERROR"
+        return $false
+    }
+
+    Write-Log "Installing the latest Node.js LTS using fnm..." -Level "INFO"
+    $installResult = Invoke-FnmCommand -ExecutablePath $fnmExecutable -Arguments @("install", "--lts", "--use")
+    if ($installResult.ExitCode -ne 0) {
+        Write-Log "fnm failed to install Node.js LTS with exit code $($installResult.ExitCode)." -Level "ERROR"
+        Write-Log ($installResult.Output | Out-String) -Level "ERROR"
+        return $false
+    }
+
+    $nodeVersionResult = Invoke-FnmCommand -ExecutablePath $fnmExecutable -Arguments @("current")
+    if ($nodeVersionResult.ExitCode -ne 0) {
+        Write-Log "Unable to determine the active Node.js version: $($nodeVersionResult.Output | Out-String)" -Level "ERROR"
+        return $false
+    }
+
+    $nodeVersionMatch = [regex]::Match(($nodeVersionResult.Output | Out-String), '(?m)^\s*(v?\d+\.\d+\.\d+)')
+    if (-not $nodeVersionMatch.Success) {
+        Write-Log "fnm did not report a valid active Node.js version: $($nodeVersionResult.Output | Out-String)" -Level "ERROR"
+        return $false
+    }
+    $nodeVersion = $nodeVersionMatch.Groups[1].Value
+
+    $defaultResult = Invoke-FnmCommand -ExecutablePath $fnmExecutable -Arguments @("default", $nodeVersion)
+    if ($defaultResult.ExitCode -ne 0) {
+        Write-Log "Unable to set Node.js $nodeVersion as fnm's default: $($defaultResult.Output | Out-String)" -Level "ERROR"
+        return $false
+    }
+
+    Write-Log "Node.js $nodeVersion is installed and set as fnm's default LTS version." -Level "INFO"
+    return $true
 }
 
 function Install-PackageWithRetry {
@@ -148,48 +365,126 @@ function Show-Summary {
         [System.Collections.Generic.List[object]]$Results
     )
 
-    $successful = ($Results | Where-Object { $_.Succeeded -eq $true }).Count
-    $failed = ($Results | Where-Object { $_.Succeeded -eq $false }).Count
+    $completed = @($Results | Where-Object { $_.Succeeded -eq $true -and $_.Skipped -ne $true }).Count
+    $skipped = @($Results | Where-Object { $_.Skipped -eq $true }).Count
+    $failed = @($Results | Where-Object { $_.Succeeded -eq $false }).Count
 
-    Write-Log "Installation summary: $successful succeeded, $failed failed." -Level "INFO"
+    Write-Log "Installation summary: $completed completed, $skipped skipped, $failed failed." -Level "INFO"
     Write-Host ""
-    Write-Host "Installation summary: $successful succeeded, $failed failed." -ForegroundColor Cyan
+    Write-Host "Installation summary: $completed completed, $skipped skipped, $failed failed." -ForegroundColor Cyan
 }
 
 # Main flow
 Ensure-Admin
 Ensure-Winget
+$latestPythonPackageId = Get-LatestPythonPackageId
 
 Write-Log "Starting developer workstation provisioning..." -Level "INFO"
 Write-Log "Log file: $logFile" -Level "INFO"
 
 # List of tools to install via winget
-# Keep these explicitly version-stable and well-known IDs.
+# Use explicit Winget IDs; Python is resolved from the current catalog.
 $tools = @(
     @{ Id = "Microsoft.VisualStudioCode"; Name = "Visual Studio Code" },
     @{ Id = "Git.Git"; Name = "Git" },
-    @{ Id = "Python.Python.3"; Name = "Python 3" },
-    @{ Id = "NodeJS.NodeJS"; Name = "Node.js" },
+    @{ Id = $latestPythonPackageId; Name = "Python $($latestPythonPackageId -replace '^Python\.Python\.', '')" },
+    @{ Id = "Schniz.fnm"; Name = "fnm (Node.js version manager)" },
     @{ Id = "Obsidian.Obsidian"; Name = "Obsidian" }
 )
 
 # Future consideration: consider using Chocolatey for enterprise environments.
 # For now, staying with winget for personal single-person use.
-Write-Log "Processing $($tools.Count) tools for installation..." -Level "INFO"
+Write-Log "Checking installation status for $($tools.Count) tools..." -Level "INFO"
+
+Write-Host ""
+Write-Host "Package check results:" -ForegroundColor Cyan
+foreach ($tool in $tools) {
+    $tool.Installed = Test-PackageInstalled -PackageId $tool.Id
+
+    if ($tool.Installed) {
+        Write-Host "Already installed (will be skipped): $($tool.Name)" -ForegroundColor DarkGray
+        Write-Log "$($tool.Name) is already installed and will be skipped." -Level "INFO"
+    } else {
+        Write-Host "Will be installed: $($tool.Name)" -ForegroundColor Yellow
+        Write-Log "$($tool.Name) is not installed and will be installed if confirmed." -Level "INFO"
+    }
+}
+
+$nodeLtsNeedsInstall = $true
+$fnmExecutable = Get-FnmExecutablePath
+if ($fnmExecutable) {
+    $nodeLtsStatus = Get-FnmLatestLtsStatus -FnmExecutable $fnmExecutable
+    if ($nodeLtsStatus.CanCheck -and $nodeLtsStatus.IsInstalled -and $nodeLtsStatus.IsDefault) {
+        $nodeLtsNeedsInstall = $false
+        Write-Host "Node.js latest LTS v$($nodeLtsStatus.LatestVersion) is installed and default (will be skipped)." -ForegroundColor DarkGray
+        Write-Log "Node.js latest LTS v$($nodeLtsStatus.LatestVersion) is already installed and default; it will be skipped." -Level "INFO"
+    } elseif ($nodeLtsStatus.CanCheck) {
+        Write-Host "Will install or update Node.js to the latest LTS v$($nodeLtsStatus.LatestVersion) with fnm." -ForegroundColor Yellow
+        Write-Log "Node.js latest LTS v$($nodeLtsStatus.LatestVersion) is not both installed and default; it will be installed or updated if confirmed." -Level "INFO"
+    } else {
+        Write-Host "Could not verify the installed Node.js LTS; will check and install the latest LTS with fnm." -ForegroundColor Yellow
+        Write-Log "Could not verify the installed Node.js LTS: $($nodeLtsStatus.ErrorMessage)" -Level "WARNING"
+    }
+} else {
+    Write-Host "Will install fnm, then install the latest Node.js LTS with fnm." -ForegroundColor Yellow
+    Write-Log "fnm is not currently available; the latest Node.js LTS will be installed after fnm if confirmed." -Level "INFO"
+}
+
+$confirmation = Read-Host -Prompt "Continue (Y) or N"
+if ($confirmation -ine "Y") {
+    Write-Log "Installation cancelled by user. No packages were installed." -Level "INFO"
+    exit 0
+}
+
+Write-Log "User confirmed installation. Processing $($tools.Count) tools..." -Level "INFO"
 
 $results = New-Object System.Collections.Generic.List[object]
+$fnmPackageSucceeded = $false
 
 foreach ($tool in $tools) {
     $installCount = $results.Count + 1
     Write-Log "[$installCount/$($tools.Count)] Processing $($tool.Name)..." -Level "INFO"
 
-    $succeeded = Install-PackageWithRetry -PackageId $tool.Id -PackageName $tool.Name -MaxAttempts 3
+    if ($tool.Installed) {
+        Write-Log "$($tool.Name) was already installed during preflight (skipped)." -Level "INFO"
+        $succeeded = $true
+        $skipped = $true
+    } else {
+        $succeeded = Install-PackageWithRetry -PackageId $tool.Id -PackageName $tool.Name -MaxAttempts 3
+        $skipped = $false
+    }
+
+    if ($tool.Id -eq "Schniz.fnm") {
+        $fnmPackageSucceeded = $succeeded
+    }
+
     $results.Add([pscustomobject]@{
         Name      = $tool.Name
         PackageId = $tool.Id
         Succeeded = $succeeded
+        Skipped   = $skipped
     })
 }
+
+if (-not $nodeLtsNeedsInstall) {
+    Write-Log "Skipping Node.js LTS; the latest LTS is already installed and is fnm's default." -Level "INFO"
+    $nodeLtsSucceeded = $true
+    $nodeLtsSkipped = $true
+} elseif ($fnmPackageSucceeded) {
+    $nodeLtsSucceeded = Install-LatestNodeLts
+    $nodeLtsSkipped = $false
+} else {
+    Write-Log "Skipping Node.js LTS installation because fnm was not installed successfully." -Level "ERROR"
+    $nodeLtsSucceeded = $false
+    $nodeLtsSkipped = $false
+}
+
+$results.Add([pscustomobject]@{
+    Name      = "Node.js latest LTS (via fnm)"
+    PackageId = "fnm install --lts"
+    Succeeded = $nodeLtsSucceeded
+    Skipped   = $nodeLtsSkipped
+})
 
 Show-Summary -Results $results
 

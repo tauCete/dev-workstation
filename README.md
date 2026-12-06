@@ -1,52 +1,47 @@
 # dev-workstation
+
 Scripts and tools for provisioning and deploying a developer workstation.
 
-## dev-tools-install.ps1
+## `dev-tools-install.ps1`
 
-`dev-tools-install.ps1` is a reusable PowerShell script for setting up a new Windows developer workstation.
+`dev-tools-install.ps1` provisions developer tools on Windows using Winget.
 
-### Execute on a new developer workstation
+### What it installs
 
-1. **Open PowerShell as Administrator**
-   - Press `Win + X` and select "Windows PowerShell (Admin)" or "Terminal (Admin)"
-   - Alternatively, search for "PowerShell" in the Start menu, right-click it, and select "Run as administrator"
+- Visual Studio Code
+- Git
+- The highest available versioned Python 3 package in the Winget catalog
+- fnm, the Node.js version manager, followed by the latest Node.js LTS release
+- Obsidian
 
-2. **Copy and paste the following command:**
+The script does not install Node.js directly through Winget. It installs fnm, uses `fnm install --lts --use` to install and activate the latest LTS version, sets that version as fnm's default, and adds fnm initialization with automatic project-version switching to the current user's PowerShell profile.
 
-```powershell
-iex (New-Object Net.WebClient).DownloadString('https://raw.githubusercontent.com/tauCete/dev-workstation/main/dev-tools-install.ps1')
-```
+### How to run
 
-3. **Press Enter** and wait for the installation to complete. The script will log all actions to `C:\t\logs\`.
-
-### What it does
-- Verifies the script is running with Administrator privileges.
-- Creates a timestamped log file under `C:\t\logs`.
-- Uses `winget` to detect and install missing developer tools.
-- Installs the following tools when they are not already present:
-  - Visual Studio Code
-  - Git
-  - Python 3
-  - Node.js
-- Logs each action, success, and error to the console and the log file.
-
-### Current scope
-The script intentionally does not install Docker Desktop or Postman right now. The repository notes indicate that Docker/Postman were temporarily removed, with Insomnia preferred instead as a lightweight API client.
-
-### Requirements
-- Windows 10 or 11
-- `winget` available on the system
-- PowerShell run as an Administrator
-
-### Example usage
-From an elevated PowerShell session:
+Run PowerShell as Administrator, then execute the local script:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\dev-tools-install.ps1
 ```
 
-### Notes
-- The script is designed to be idempotent: it checks whether each package is already installed before attempting installation.
-- Log files are created with names like `install-YYYY-MM-DD_HH-mm-ss.log`.
-- The script is intentionally simple and easy to extend with additional software or alternative package managers in the future.
+Alternatively, download and run the script from an elevated PowerShell session:
+
+```powershell
+iex (New-Object Net.WebClient).DownloadString('https://raw.githubusercontent.com/tauCete/dev-workstation/main/dev-tools-install.ps1')
+```
+
+Before installing anything, the script checks which Winget packages are already installed and reports what it plans to install. When fnm is available, it compares the latest remote LTS version with the locally installed and default Node.js versions; if they match, Node.js is reported as already installed and skipped. Otherwise, the script reports that it will install or update Node.js through fnm. The script proceeds only when the user enters `Y` at the `Continue (Y) or N` prompt; any other response cancels.
+
+### Requirements and behavior
+
+- Windows 10 or 11, PowerShell, and Winget must be available.
+- The script must run as Administrator.
+- An internet connection is needed to search Winget, check the latest Node.js LTS, and download missing software.
+- Existing Winget packages are reported as skipped; missing packages are installed after confirmation.
+- Python selection searches the `Python.Python.3.*` Winget IDs and chooses the highest available Python 3 minor version.
+- fnm is added to the current user's PowerShell profile. With its `--use-on-cd` integration, fnm can switch versions when entering a project that has a `.node-version` or `.nvmrc` file.
+- The final summary reports completed actions, skipped packages, and failures separately.
+- Timestamped logs are saved under `C:\t\logs`; if that location is unavailable, the script uses `%TEMP%\dev-workstation-logs`.
+
+The script does not currently install Docker Desktop or Postman.
