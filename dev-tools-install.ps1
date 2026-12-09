@@ -65,6 +65,62 @@ function Ensure-Winget {
     }
 }
 
+function Get-Wsl2PrerequisiteStatus {
+    $requiredFeatures = @(
+        "Microsoft-Windows-Subsystem-Linux",
+        "VirtualMachinePlatform"
+    )
+    $featureStates = foreach ($featureName in $requiredFeatures) {
+        $feature = Get-WindowsOptionalFeature -Online -FeatureName $featureName -ErrorAction Stop
+        [pscustomobject]@{
+            Name  = $featureName
+            State = $feature.State.ToString()
+        }
+    }
+
+    $allFeaturesEnabledOrPending = @(
+        $featureStates | Where-Object {
+            $_.State -eq "Enabled" -or $_.State -eq "EnablePending"
+        }
+    ).Count -eq $requiredFeatures.Count
+
+    return [pscustomobject]@{
+        IsEnabled      = @($featureStates | Where-Object { $_.State -eq "Enabled" }).Count -eq $requiredFeatures.Count
+        RestartPending = $allFeaturesEnabledOrPending -and @($featureStates | Where-Object { $_.State -eq "EnablePending" }).Count -gt 0
+        FeatureStates  = $featureStates
+    }
+}
+
+function Install-Wsl2Prerequisites {
+    $wslCommand = Get-Command wsl.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $wslCommand) {
+        throw "wsl.exe was not found. Update Windows or install the Windows Subsystem for Linux, then rerun this script."
+    }
+
+    Write-Log "Enabling the Windows Subsystem for Linux and Virtual Machine Platform features..." -Level "INFO"
+    $output = & $wslCommand.Source --install --no-distribution 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($output) {
+        Write-Log ($output | Out-String).Trim() -Level "INFO"
+    }
+    if ($exitCode -ne 0) {
+        throw "wsl --install --no-distribution failed with exit code $exitCode."
+    }
+
+    $status = Get-Wsl2PrerequisiteStatus
+    if ($status.IsEnabled) {
+        Write-Log "WSL2 Windows features are enabled." -Level "INFO"
+        return $false
+    }
+    if ($status.RestartPending) {
+        Write-Log "WSL2 feature activation is pending a Windows restart." -Level "WARNING"
+        return $true
+    }
+
+    $states = $status.FeatureStates | ForEach-Object { "$($_.Name)=$($_.State)" }
+    throw "WSL2 features were not enabled after running the WSL installer: $($states -join ', '). Restart Windows if requested, then rerun this script."
+}
+
 function Test-PackageInstalled {
     param(
         [Parameter(Mandatory = $true)][string]$PackageId
@@ -377,10 +433,23 @@ function Show-Summary {
 # Main flow
 Ensure-Admin
 Ensure-Winget
+$wsl2Status = Get-Wsl2PrerequisiteStatus
+$wsl2SetupNeeded = -not ($wsl2Status.IsEnabled -or $wsl2Status.RestartPending)
 $latestPythonPackageId = Get-LatestPythonPackageId
 
 Write-Log "Starting developer workstation provisioning..." -Level "INFO"
 Write-Log "Log file: $logFile" -Level "INFO"
+
+if ($wsl2SetupNeeded) {
+    Write-Host "Will enable the Windows Subsystem for Linux and Virtual Machine Platform features for WSL2." -ForegroundColor Yellow
+    Write-Log "WSL2 Windows features are not enabled and will be prepared if installation is confirmed." -Level "INFO"
+} elseif ($wsl2Status.RestartPending) {
+    Write-Host "WSL2 feature activation is pending a Windows restart." -ForegroundColor Yellow
+    Write-Log "WSL2 feature activation is pending a Windows restart." -Level "WARNING"
+} else {
+    Write-Host "WSL2 Windows features are already enabled (will be skipped)." -ForegroundColor DarkGray
+    Write-Log "WSL2 Windows features are already enabled and will be skipped." -Level "INFO"
+}
 
 # List of tools to install via winget
 # Use explicit Winget IDs; Python is resolved from the current catalog.
@@ -439,6 +508,24 @@ if ($confirmation -ine "Y") {
 Write-Log "User confirmed installation. Processing $($tools.Count) tools..." -Level "INFO"
 
 $results = New-Object System.Collections.Generic.List[object]
+$wsl2RestartRequired = $wsl2Status.RestartPending
+if ($wsl2SetupNeeded) {
+    $wsl2RestartRequired = Install-Wsl2Prerequisites
+    $results.Add([pscustomobject]@{
+        Name      = "WSL2 Windows features"
+        PackageId = "wsl --install --no-distribution"
+        Succeeded = $true
+        Skipped   = $false
+    })
+} else {
+    $results.Add([pscustomobject]@{
+        Name      = "WSL2 Windows features"
+        PackageId = "wsl --install --no-distribution"
+        Succeeded = $true
+        Skipped   = $true
+    })
+}
+
 $fnmPackageSucceeded = $false
 
 foreach ($tool in $tools) {
@@ -487,6 +574,11 @@ $results.Add([pscustomobject]@{
 })
 
 Show-Summary -Results $results
+
+if ($wsl2RestartRequired) {
+    Write-Log "Restart Windows to complete WSL2 feature activation before installing an Ubuntu distro." -Level "WARNING"
+    Write-Host "Restart Windows to complete WSL2 feature activation before installing an Ubuntu distro." -ForegroundColor Yellow
+}
 
 Write-Log "Developer workstation setup complete!" -Level "INFO"
 Write-Host "Developer workstation setup complete!" -ForegroundColor Cyan
